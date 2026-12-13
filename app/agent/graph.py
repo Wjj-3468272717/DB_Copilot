@@ -4,11 +4,11 @@
 
     START → parse_intent → generate_sql → validate_sql → execute_sql → END
 
-四个节点里，`parse_intent` 和 `generate_sql` 现在是**写死的常量**；`validate_sql` 和
-`execute_sql` 调的是前两轮做好的真模块。这样这一轮只考一件事：图怎么跑、state 怎么流。
+四个节点里，`parse_intent` 已经是真模型（I6），`generate_sql` 仍是**写死的常量**（I7 替换）；
+`validate_sql` 和 `execute_sql` 从一开始就是真模块。
 
 后面几轮各自替换一个零件：
-    I6 → parse_intent 换成真模型     I7 → generate_sql 换成真模型
+    I7 → generate_sql 换成真模型
     I8 → 把节点里那个 if 抬到图上，变成条件边     I9 → 加回边和重试上限
 """
 
@@ -19,6 +19,7 @@ import uuid
 
 from langgraph.graph import END, START, StateGraph
 
+from app.agent.nodes.parse_intent import parse_intent
 from app.agent.state import CopilotState
 from app.sql.executor import execute as run_query
 from app.sql.validator import validate_sql as run_validator
@@ -30,22 +31,9 @@ DEMO_QUESTION = "最近 30 天每天的商品发布成功率是多少？"
 # 节点：一个个普通函数。入参是当前 state，返回"要改的那几个键"。
 # --------------------------------------------------------------------------
 
-def parse_intent(state: CopilotState) -> dict:
-    """① 自然语言 → 结构化意图。
-
-    I5 里写死：任务是聚合、指标是发布成功率、维度是日期、范围是最近 30 天。
-    I6 会把函数体换成一次真实的 LLM 结构化输出调用，输入的 user_question 不变。
-    """
-    return {
-        "intent": {
-            "task_type": "aggregation",
-            "entities": ["publish_attempts"],
-            "metrics": ["发布成功率"],
-            "dimensions": ["日期"],
-            "time_range": "last_30_days",
-            "clarification_needed": False,
-        }
-    }
+# ① parse_intent 已经从 graph.py 搬到了 app/agent/nodes/parse_intent.py。
+#    图只认"一个可调用的函数"，不关心它住在哪个文件里——所以这次搬家只改了上面那行 import，
+#    四个节点之间的边一条都没动。
 
 
 def generate_sql(state: CopilotState) -> dict:

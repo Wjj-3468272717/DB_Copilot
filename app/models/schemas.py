@@ -1,0 +1,61 @@
+"""业务对象的 Pydantic 定义 —— 也就是"校验边界"。
+
+和 State 的分工：
+- State（TypedDict）负责"装得下"，随意、宽容；
+- 这里的模型负责"挡得住"，模型输出必须严格符合结构才能进 State。
+
+一个 `with_structured_output(QueryIntent)` 会把这份 JSON Schema 交给 DeepSeek，
+字段名、Literal 取值、description 都会变成给模型的指令——所以 description 不是注释，
+是 prompt 的一部分。
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+TaskType = Literal[
+    "aggregation",  # 聚合统计：多少、多少天、成功率
+    "filter",       # 条件筛选：哪些、列出
+    "comparison",   # 对比：相比、高于、低于
+    "trend",        # 趋势：每天、逐月、变化
+    "detail",       # 明细：具体某几条记录
+    "diagnosis",    # 归因：为什么、主要原因
+    "unknown",      # 判断不了
+]
+
+
+class QueryIntent(BaseModel):
+    """一次提问的结构化意图（spec §4.1）。"""
+
+    task_type: TaskType = Field(description="问题属于哪一类分析任务")
+
+    entities: list[str] = Field(
+        default_factory=list,
+        description="问题涉及的业务对象，用库里的表名或业务名，例如 商家、商品、订单",
+    )
+    metrics: list[str] = Field(
+        default_factory=list,
+        description="要计算的指标，例如 发布成功率、订单数、成交金额",
+    )
+    dimensions: list[str] = Field(
+        default_factory=list,
+        description="分组或对比的维度，例如 日期、城市、商家",
+    )
+    time_range: str | None = Field(
+        default=None,
+        description="时间范围的自然语言描述，例如 最近30天、本周、2026-11；没提到就留空",
+    )
+    filters: dict[str, str] = Field(
+        default_factory=dict,
+        description="已知的筛选条件，键是字段或业务名，值是字符串，例如 {'city': '上海'}",
+    )
+    missing_information: list[str] = Field(
+        default_factory=list,
+        description="要回答这个问题还缺什么关键信息，例如 时间范围不明确、指标口径未定义",
+    )
+    clarification_needed: bool = Field(
+        default=False,
+        description="关键条件缺失、直接生成 SQL 会靠猜时为 true",
+    )

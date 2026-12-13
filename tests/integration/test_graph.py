@@ -1,9 +1,21 @@
-"""图的集成测试：真跑一次 invoke，确认 state 流转和"校验不过就不执行"。"""
+"""图的集成测试：真跑一次 invoke，确认 state 流转和"校验不过就不执行"。
+
+注意：端到端测试里 `parse_intent` 被换成了假实现（见 `_fake_llm` fixture）。
+真实模型调用放在 `test_parse_intent_with_real_llm`，默认跳过（要花钱、且结果不确定），
+用 `$env:RUN_LLM_TESTS=1` 才跑。
+
+这不是作弊：图里唯一的外部依赖就是模型，把它换掉之后，
+"state 怎么流、边怎么走、校验拦不拦得住" 才能稳定地测。
+"""
+
+import os
 
 import pytest
 
 from app.agent.graph import DEMO_QUESTION, execute_sql, graph
+from app.agent.nodes import parse_intent as parse_intent_module
 from app.core.config import settings
+from app.models.schemas import QueryIntent
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -24,7 +36,24 @@ def _require_db():
         pytest.skip(f"MySQL 不可用，先运行 scripts/db_init.ps1：{exc}")
 
 
-def test_graph_runs_end_to_end():
+@pytest.fixture
+def _fake_llm(monkeypatch):
+    """把"调用模型"换成"返回固定意图"，图本身一行都不用改。"""
+
+    class _FakeStructured:
+        def invoke(self, messages):
+            return QueryIntent(
+                task_type="aggregation",
+                entities=["publish_attempts"],
+                metrics=["发布成功率"],
+                dimensions=["日期"],
+                time_range="最近30天",
+            )
+
+    monkeypatch.setattr(parse_intent_module, "_structured_llm", lambda: _FakeStructured())
+
+
+def test_graph_runs_end_to_end(_fake_llm):
     """四个节点走完，state 里应该同时有 intent / 校验结果 / 真数据。"""
     final_state = graph.invoke(
         {
@@ -62,3 +91,19 @@ def test_execute_node_refuses_when_validation_missing():
 
     assert result["execution_result"] is None
     assert result["error"]
+
+
+@pytest.mark.skipif(
+    os.getenv("RUN_LLM_TESTS") != "1",
+    reason="真实模型调用，默认跳过；设 RUN_LLM_TESTS=1 才跑",
+)
+def test_parse_intent_with_real_llm():
+    """真的调一次 DeepSeek，确认 key、base_url、结构化输出整条链路通。"""
+    result = parse_intent_module.parse_intent(
+        {"user_question": "最近 30 天每天的商品发布成功率是多少？"}
+    )
+
+    intent = result["intent"]
+    assert intent["task_type"] in {"aggregation", "trend"}
+    assert "发布成功率" in "".join(intent["metrics"])
+    assert intent["clarification_needed"] is False

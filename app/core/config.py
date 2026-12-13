@@ -34,5 +34,10 @@ class Settings(BaseSettings):
     sql_row_limit: int = Field(default=200, ge=1, le=10_000)
     sql_timeout_ms: int = Field(default=5000, ge=100, le=60_000)
 
+    # ---- LLM（I6 起用）----
+    deepseek_api_key: SecretStr = SecretStr("")
+    deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-chat"
+
 
 settings = Settings()
