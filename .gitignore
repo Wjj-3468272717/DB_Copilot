@@ -225,3 +225,7 @@ __marimo__/
 # ---- DB Copilot ----
 .data/
 
+
+# ---- IDE ----
+.idea/
+

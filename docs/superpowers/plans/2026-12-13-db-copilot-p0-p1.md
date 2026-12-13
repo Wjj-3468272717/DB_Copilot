@@ -109,10 +109,17 @@ def test_syntax_error_is_safe(): 断言非法 SQL 的 success 为 False、error_
 ## Task 4（I3）: 补齐 4 张表 + 种子
 
 **Files:**
-- Create: `scripts/sql/002_seed.sql`
+- Create: `scripts/sql/002_seed.sql`（生成物，入库）
+- Create: `scripts/gen_seed.py`（生成器，固定种子 20261213，重跑输出逐字节一致）
 
 **Interfaces:**
-- Produces: `products` / `publish_attempts` / `orders` / `order_items` 四张表及其种子数据；发布成功率与订单额口径可被 SQL 复现。
+- Produces: `products`(25) / `publish_attempts`(183) / `orders`(72) / `order_items`(82) 四张表及其种子数据；发布成功率与订单额口径可被 SQL 复现。
+
+**实际口径（写给后续任务）**：
+- 日期一律用 `@day0 = CURDATE()` 的偏移表达，所以任何时候跑都有"最近 30 天"数据；行数与分布不随日期变，评测数值仍然固定。
+- `orders.amount` 恒等于该订单 `SUM(quantity*unit_price)`（已用 HAVING 校验，0 行不一致）。
+- 发布失败率：商家 5 ≈ 73%、12 ≈ 56%、整体 ≈ 17%；商家 5 的主因是"资质缺失"（6/10），可用于诊断类问题。
+- `西安` 只在 30 天以外出现，用于构造"最近 30 天该城市无订单"的空结果。
 
 - [ ] **Step 1: 写 DDL + 种子**：每张表 30–200 行，保证"按天看成功率"和"按城市看订单额"两个场景有非平凡分布（含空结果城市、含失败原因分布）。
 - [ ] **Step 2: 验证三条业务 SQL 出真数**：①按天发布成功率 ②按城市订单数与成交额 ③某商家失败原因 Top3。
