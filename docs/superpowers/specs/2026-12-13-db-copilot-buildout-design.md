@@ -1,8 +1,9 @@
 # DB Copilot 分步构建方案（设计文档）
 
-> 版本：v2 · 日期：2026-12-13 · 状态：待确认
+> 版本：v3 · 日期：2026-12-13 · 状态：已确认
 > 上游权威：`DB_Copilot_Project_Spec.md`（架构、约束、验收标准以它为准）
 > v2 变更：补 I0 脚手架与 I10 成答（12→14 步）；追问改短路；补 State 类型、驱动、指标口径三项决策。
+> v3 变更：数据库改为复用已有的 `mp-mysql` 容器（3307），不再自建 mysqld；补两条 Windows/PowerShell 实施注意事项。
 
 ## 1. 这份文档解决什么
 
@@ -29,8 +30,8 @@ spec 已经回答"做什么、不许做什么、怎么算验收"。它没有回�
 
 | 决策 | 选择 | 理由 |
 | --- | --- | --- |
-| 数据库 | 本地 MySQL 8.4.9，**项目自带数据目录** `.data/mysql`，端口 **3307** | 系统服务 MySQL84 需要管理员权限才能启动，当前会话没有；用同一个 `mysqld.exe` 跑项目私有数据目录，无需提权、可随时删掉重建、不污染系统库。已实测可行。 |
-| 端口 | 3307（不用 3306） | 避开系统 MySQL84，两个库可共存。 |
+| 数据库 | 机器上**已经在跑的 Docker 容器 `mp-mysql`（mysql:8.0.46）**，`127.0.0.1:3307`，我们的库名 `db_copilot`，只读账号 `db_copilot_ro` | 3307 是另一个项目（marketing-platform）起的实例，root 可用。MySQL 里库与库天然隔离，建独立库不碰 `marketing`。**代价**：数据住在那个项目的卷里，它 `docker compose down -v` 时我们的表会一起消失——所以建库/种子全部写成可重放的 `scripts/sql/*.sql`，一条 `scripts/db_init.ps1` 就能恢复。想彻底隔离，随时可换成本项目专用容器（换 3308、自己的卷），代码只改 `.env` 两行。 |
+| 端口 | 3307（沿用共享实例），不用系统 MySQL84 的 3306 | 系统 MySQL84 服务需要管理员权限才能启动，当前会话没有。 |
 | Python | 3.13.13 | 满足 spec §14.2 的 ≥3.11（Langfuse SDK v5）。 |
 | 依赖管理 | `uv` + `pyproject.toml` + `uv.lock` | spec §12 要求锁版本；uv 装环境比 pip 快一个数量级。 |
 | 数据库驱动 | `pymysql[rsa]` | 同步、依赖少。MySQL 8.4 默认 `caching_sha2_password`，缺 `cryptography` 会直接连不上，所以带 extra。 |
@@ -102,6 +103,8 @@ order_items(id, order_id → orders.id, product_id → products.id, quantity, un
 - **LangGraph API 以 1.0 为准**：`StateGraph` / `START` / `END` / `add_conditional_edges` / `compile(name=...)`，不用旧版写法；版本锁在 `pyproject.toml`。
 - **每步只跑得起一半也算正常**：I5 的图在 I6 之前没有智能，只能查固定问题。这是刻意的——先让骨架跑通，再接大脑。
 - **I12 需要你提供 Langfuse Cloud 的 key**，否则那一步只能"写好了但验收不了"。如果到那时你不想用 Cloud，我们再单独讨论自托管。
+- **`.ps1` 脚本必须存成 UTF-8 带 BOM**：Windows PowerShell 5.1 会把无 BOM 的中文脚本按 GBK 解析，直接报一堆莫名其妙的语法错误（I1 实际踩过）。另外执行策略默认禁止运行脚本，用 `powershell -ExecutionPolicy Bypass -File .\scripts\db_init.ps1` 调用。
+- **只读账号用 `'db_copilot_ro'@'%'`**：从宿主机连容器时，MySQL 看到的来源是 Docker 网桥地址（实测 `172.19.0.1`），写 `@'127.0.0.1'` 会连不上。限制落在"只有 SELECT on db_copilot.*"上，不是 hosts 上。
 
 ## 9. 需要你准备 / 留给我决定的
 

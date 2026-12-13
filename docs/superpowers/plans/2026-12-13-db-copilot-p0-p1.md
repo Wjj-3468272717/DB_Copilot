@@ -50,18 +50,20 @@ Expected: 打印 3.13.x 与 langgraph 1.x 版本号，无报错。
 
 ---
 
-## Task 2（I1）: 起库 + 只读账号 + merchants 表
+## Task 2（I1）: 建库 + 只读账号 + merchants 表
+
+> 实际落点与原计划不同：3307 上已有另一个项目的容器 `mp-mysql`（mysql:8.0.46），经用户确认直接在其中建独立库，不再自建 mysqld。
 
 **Files:**
-- Create: `scripts/db_start.ps1`（初始化 `.data/mysql`、启动 mysqld on 3307、建库建账号）
-- Create: `scripts/sql/001_init.sql`（`merchants` DDL + 20 行种子）
+- Create: `scripts/db_init.ps1`（读 `.env` → 跑 `sql/*.sql` → 创建/校正只读账号 → 只读自检）
+- Create: `scripts/sql/001_init.sql`（`merchants` DDL + 20 行种子，可重复执行）
 
 **Interfaces:**
-- Produces: `127.0.0.1:3307` 上的库 `db_copilot`；账号 `db_copilot_ro` 对该库只有 `SELECT`；表 `merchants(id INT PK AUTO_INCREMENT, name VARCHAR(64), city VARCHAR(32), onboarded_at DATETIME)` 共 20 行。
+- Produces: `127.0.0.1:3307` 上的库 `db_copilot`；账号 `db_copilot_ro`@`%` 对该库只有 `SELECT`；表 `merchants(id INT UNSIGNED PK AUTO_INCREMENT, name VARCHAR(64), city VARCHAR(32), onboarded_at DATETIME)` 共 20 行（6 城市，2023-03 ~ 2025-02）。
 
-- [ ] **Step 1: 写 `db_start.ps1`**：参数化端口/目录；首次运行 `mysqld --initialize-insecure`，之后直接启动；等待端口可连；输出启动结果。
-- [ ] **Step 2: 写 `001_init.sql`**：建库建表 + 20 行商家种子（覆盖 5 个城市、不同入驻时间）。
-- [ ] **Step 3: 建只读账号**：`GRANT SELECT ON db_copilot.* TO 'db_copilot_ro'@'127.0.0.1'`。
+- [ ] **Step 1: 写 `001_init.sql`**：`CREATE DATABASE IF NOT EXISTS` + `CREATE TABLE IF NOT EXISTS` + 显式 id 的 20 行种子（`ON DUPLICATE KEY UPDATE`，重跑不炸）。
+- [ ] **Step 2: 写 `db_init.ps1`**：凭证只从 `.env` 读，密码走 `MYSQL_PWD` 环境变量不进命令行；管道编码固定 UTF-8（5.1 默认 GBK 会毁掉中文）。
+- [ ] **Step 3: 建只读账号**：`CREATE USER IF NOT EXISTS 'db_copilot_ro'@'%'` → 同步密码 → `REVOKE ALL` → `GRANT SELECT ON db_copilot.*`。
 - [ ] **Step 4: 验证读**
 
 Run: `mysql -h 127.0.0.1 -P 3307 -u db_copilot_ro -p db_copilot -e "select count(*) from merchants"`
