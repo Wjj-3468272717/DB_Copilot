@@ -93,7 +93,9 @@ Expected: `ERROR 1142 (42000): INSERT command denied`
 def test_select_returns_rows(): 断言 count(*) 查询 row_count == 20 且 success 为 True
 def test_empty_result_is_success(): 断言查不存在城市的查询 success 为 True、row_count == 0
 def test_row_limit_applied(): 断言 sql_row_limit=5 时返回 5 行且 row_count == 5
-def test_timeout_error(): 断言 SELECT SLEEP(3) 在 timeout=500 下 error_code == "timeout" 且 success 为 False
+def test_timeout_error(): 6 路自连接 + DISTINCT（20^6 行）在 timeout=300 下 error_code == "timeout"、success 为 False、elapsed < 2000ms
+# 实测记录：SELECT SLEEP(3) 不能用——max_execution_time 打断 SLEEP 时它返回 1 而不是报错，
+# 语句"成功"结束（500ms 就返回 success=True）。BENCHMARK() 同理返回 0。必须用真的算很久的查询。
 def test_syntax_error_is_safe(): 断言非法 SQL 的 success 为 False、error_code 非空、error_message 不含 "You have an error in your SQL syntax" 原文
 ```
 
