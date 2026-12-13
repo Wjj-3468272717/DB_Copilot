@@ -8,6 +8,7 @@ dependencies = [
     "langchain-core>=1.0,<2",
     "pydantic-settings>=2.4",
     "pymysql[rsa]>=1.1",
+    "sqlglot>=25",
 ]
 
 [dependency-groups]

@@ -156,6 +156,13 @@ test_unparsable_sql_rejected: "SELEC id FROM" → ok False, rule "parse_error"
 - [ ] **Step 4: 跑测试确认全绿**
 - [ ] **Step 5: Commit** `feat(sql): AST-based read-only validator`
 
+**实现笔记（sqlglot 30.40.0 实测）**：
+- `SELECT ...; -- 注释` 会解析出第二个 `exp.Semicolon` 节点，必须过滤掉，否则每句带分号的查询都被判成 `multi_statement`。
+- `INTO OUTFILE / DUMPFILE` 在所有写法下都 **ParseError**，不会产出 `exp.Into` 节点。所以先在原文上正则标注 `forbidden_clause`（只为给出可读原因），真正的拒绝仍然靠"解析失败即拒绝"。
+- CTE 的名字会作为 `exp.Table` 出现（`WITH x AS ... SELECT * FROM x` 里 `x` 是表），必须先收集 `exp.CTE.alias` 再跳过，否则合法 CTE 会被误杀。
+- 表达式里的表名要同时看 `table.name` 和 `table.db`：`information_schema.tables` 的 `name` 只是 `tables`。
+- LIMIT 超限选择 **拒绝**（`limit_too_large`）而不是静默截断：截断等于隐藏"结果不完整"。
+
 ---
 
 ## Task 6（I5）: 第一张 LangGraph 图
