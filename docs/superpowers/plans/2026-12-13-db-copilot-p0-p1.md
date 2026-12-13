@@ -1,0 +1,167 @@
+# DB Copilot P0–P1 阶段实现计划（I0–I5）
+
+> **给执行者**：本计划按 Task 顺序执行；每个 Task 结束提交一次。第 6 步之后的任务（I6–I13）等走到时再展开。
+> **Goal:** 让仓库从"只有文档"变成"能跑通一张真实的 LangGraph 图"——库能查、Python 能只读读库、危险 SQL 被拦、图能跑出真实查询结果。
+> **Architecture:** 自底向上。先建可独立测试的确定性层（数据库、执行器、校验器），再把它们包进 LangGraph 节点。图在第 5 步才出现，且其中两个节点仍是写死的常量，用来隔离"LangGraph 概念"和"LLM 行为"两件事。
+> **Tech Stack:** Python 3.13 / uv / MySQL 8.4（项目私有数据目录）/ pymysql[rsa] / sqlglot / LangGraph 1.x / pytest
+> **Spec:** `DB_Copilot_Project_Spec.md`（上游）、`docs/superpowers/specs/2026-12-13-db-copilot-buildout-design.md`（落地设计）
+
+## Global Constraints
+
+- Python ≥ 3.11（本机 3.13.13）；依赖版本由 `uv.lock` 锁定。
+- 应用连接数据库只用 `db_copilot_ro`（仅 `SELECT`）；`root` 只用于 DDL 与种子。
+- SQL 执行前必须通过 AST 校验（spec §8 红线 3）；校验器与执行器是两个独立模块，执行器不调用校验器，由调用方（节点）按顺序组合。
+- 禁止多语句；单次查询必须有超时（默认 5000ms）与返回行数上限（默认 200）。
+- SQL 方言固定 MySQL。
+- 密钥只从环境变量读取，不写进代码、日志、state。
+- 所有面向用户的失败都必须有稳定 `error_code` + 脱敏 `safe_error_message`。
+
+## Review Focus
+
+按"最容易被忽略、一忽略就骗人"排序。每条都要在该 Task 的测试里钉住：
+
+1. **多语句/注入**：`SELECT 1; DROP TABLE merchants` —— 必须在解析层拒绝，不能靠执行器只执行第一条。（Task 5）
+2. **非白名单表**：`information_schema.tables`、`mysql.user` 造出的"合法 SELECT" —— 必须在 AST 里查表名白名单。（Task 5）
+3. **查询超时**：`SELECT SLEEP(3)` 这类慢查询 —— 500ms 超时必须中止并返回 `error_code="timeout"`，而不是挂住进程。（Task 3）
+4. **只读账号真只读**：用 `db_copilot_ro` 执行 `INSERT` —— 必须被数据库拒绝（这是第三层防线，不能只靠代码）。（Task 2）
+5. **零行结果**：合法查询返回 0 行 —— 执行器必须返回 `success=True, row_count=0`，由上层决定措辞，不能把它当错误也不能当成"业务上不存在"。（Task 3；成答措辞在 I10）
+
+---
+
+## Task 1（I0）: 项目脚手架
+
+**Files:**
+- Create: `pyproject.toml`
+- Create: `.env.example`
+- Modify: `.gitignore`（追加项目私有块）
+
+**Interfaces:**
+- Produces: 可 `uv sync` 的环境；`app/` 包根目录；`.env.example` 的全部变量名（后续 Task 只读这些名字）。
+
+- [ ] **Step 1: 写 `pyproject.toml`**：`requires-python = ">=3.11"`，运行时依赖 `langgraph>=1.0,<2`、`langchain-core>=1.0,<2`；dev 组 `pytest>=8.4`。
+- [ ] **Step 2: 写 `.env.example`**：只放变量名与占位符，覆盖 DB / LLM / 执行限制 / Langfuse 四组。
+- [ ] **Step 3: `.gitignore` 追加** `.data/`（MySQL 私有数据目录）。
+- [ ] **Step 4: 安装并验证**
+
+Run: `uv sync` 然后 `uv run python -c "import sys, langgraph; print(sys.version); print(langgraph.__version__)"`
+Expected: 打印 3.13.x 与 langgraph 1.x 版本号，无报错。
+
+- [ ] **Step 5: Commit** `chore: project scaffold`
+
+---
+
+## Task 2（I1）: 起库 + 只读账号 + merchants 表
+
+**Files:**
+- Create: `scripts/db_start.ps1`（初始化 `.data/mysql`、启动 mysqld on 3307、建库建账号）
+- Create: `scripts/sql/001_init.sql`（`merchants` DDL + 20 行种子）
+
+**Interfaces:**
+- Produces: `127.0.0.1:3307` 上的库 `db_copilot`；账号 `db_copilot_ro` 对该库只有 `SELECT`；表 `merchants(id INT PK AUTO_INCREMENT, name VARCHAR(64), city VARCHAR(32), onboarded_at DATETIME)` 共 20 行。
+
+- [ ] **Step 1: 写 `db_start.ps1`**：参数化端口/目录；首次运行 `mysqld --initialize-insecure`，之后直接启动；等待端口可连；输出启动结果。
+- [ ] **Step 2: 写 `001_init.sql`**：建库建表 + 20 行商家种子（覆盖 5 个城市、不同入驻时间）。
+- [ ] **Step 3: 建只读账号**：`GRANT SELECT ON db_copilot.* TO 'db_copilot_ro'@'127.0.0.1'`。
+- [ ] **Step 4: 验证读**
+
+Run: `mysql -h 127.0.0.1 -P 3307 -u db_copilot_ro -p db_copilot -e "select count(*) from merchants"`
+Expected: `20`
+
+- [ ] **Step 5: 验证写被拒**（Review Focus 4）
+
+Run: 同一账号执行 `insert into merchants(name,city,onboarded_at) values('x','y',now())`
+Expected: `ERROR 1142 (42000): INSERT command denied`
+
+- [ ] **Step 6: Commit** `feat(db): mysql dev instance, read-only account, merchants table`
+
+---
+
+## Task 3（I2）: 配置 + 只读执行器
+
+**Files:**
+- Create: `app/core/config.py`、`app/sql/executor.py`
+- Test: `tests/integration/test_executor.py`
+
+**Interfaces:**
+- Produces: `settings`（`pydantic-settings`，字段 `db_host/db_port/db_name/db_user/db_password/sql_row_limit/sql_timeout_ms`）；`execute(sql: str) -> QueryExecutionResult`，其中 `QueryExecutionResult(success: bool, columns: list[str], rows: list[dict], row_count: int, elapsed_ms: int, error_code: str | None, safe_error_message: str | None)`。
+
+- [ ] **Step 1: 写失败测试**（`tests/integration/test_executor.py`）
+
+```python
+def test_select_returns_rows(): 断言 count(*) 查询 row_count == 20 且 success 为 True
+def test_empty_result_is_success(): 断言查不存在城市的查询 success 为 True、row_count == 0
+def test_row_limit_applied(): 断言 sql_row_limit=5 时返回 5 行且 row_count == 5
+def test_timeout_error(): 断言 SELECT SLEEP(3) 在 timeout=500 下 error_code == "timeout" 且 success 为 False
+def test_syntax_error_is_safe(): 断言非法 SQL 的 success 为 False、error_code 非空、error_message 不含 "You have an error in your SQL syntax" 原文
+```
+
+- [ ] **Step 2: 跑测试确认全红**（模块不存在）
+- [ ] **Step 3: 实现 `config.py` 与 `executor.py`**：pymysql 连接（`connect_timeout`、`read_timeout` 由 `sql_timeout_ms` 换算）；异常映射到 `error_code`（`timeout` / `syntax_error` / `permission` / `unknown`）；错误信息脱敏后写入 `safe_error_message`。
+- [ ] **Step 4: 跑测试确认全绿**
+- [ ] **Step 5: Commit** `feat(sql): config and read-only executor`
+
+---
+
+## Task 4（I3）: 补齐 4 张表 + 种子
+
+**Files:**
+- Create: `scripts/sql/002_seed.sql`
+
+**Interfaces:**
+- Produces: `products` / `publish_attempts` / `orders` / `order_items` 四张表及其种子数据；发布成功率与订单额口径可被 SQL 复现。
+
+- [ ] **Step 1: 写 DDL + 种子**：每张表 30–200 行，保证"按天看成功率"和"按城市看订单额"两个场景有非平凡分布（含空结果城市、含失败原因分布）。
+- [ ] **Step 2: 验证三条业务 SQL 出真数**：①按天发布成功率 ②按城市订单数与成交额 ③某商家失败原因 Top3。
+- [ ] **Step 3: Commit** `feat(db): products, publish attempts and orders schema`
+
+---
+
+## Task 5（I4）: SQL AST 校验器（测试先行）
+
+**Files:**
+- Create: `app/sql/validator.py`
+- Test: `tests/unit/test_validator.py`
+
+**Interfaces:**
+- Produces: `validate_sql(sql: str) -> ValidationResult(ok: bool, rule: str | None, message: str | None, sql: str)`；`sql` 为可能被补齐 `LIMIT` 后的语句，`rule` 为稳定规则名（用于 Langfuse 与评测统计）。
+
+- [ ] **Step 1: 写失败测试**
+
+```python
+test_allows_simple_select: "SELECT id, name FROM merchants" → ok True
+test_allows_join_on_whitelist: merchants JOIN products → ok True
+test_rejects_multi_statement: "SELECT 1; DROP TABLE merchants" → ok False, rule "multi_statement"
+test_rejects_dml: "DELETE FROM merchants" → ok False, rule "not_select"
+test_rejects_ddl: "CREATE TABLE t(id int)" → ok False, rule "not_select"
+test_rejects_unknown_table: "SELECT * FROM information_schema.tables" → ok False, rule "table_not_allowed"
+test_rejects_outfile: "SELECT * FROM merchants INTO OUTFILE '/tmp/x'" → ok False, rule "forbidden_clause"
+test_adds_limit_when_missing: "SELECT id FROM merchants" → ok True 且 sql 以 " LIMIT 200" 结尾
+test_keeps_existing_limit: "... LIMIT 5" → sql 不被改写
+test_unparsable_sql_rejected: "SELEC id FROM" → ok False, rule "parse_error"
+```
+
+- [ ] **Step 2: 跑测试确认全红**
+- [ ] **Step 3: 实现**：`sqlglot.parse(sql, read="mysql")`；语句数 >1 拒绝；根节点必须 `exp.Select`（含 CTE 时首层仍需 SELECT）；遍历 `exp.Table` 校验白名单；拒绝 `INTO OUTFILE`/`LOAD_FILE`/`SLEEP`；无 `Limit` 时补 `LIMIT {settings.sql_row_limit}`。
+- [ ] **Step 4: 跑测试确认全绿**
+- [ ] **Step 5: Commit** `feat(sql): AST-based read-only validator`
+
+---
+
+## Task 6（I5）: 第一张 LangGraph 图
+
+**Files:**
+- Create: `app/agent/state.py`、`app/agent/graph.py`
+
+**Interfaces:**
+- Consumes: `validate_sql`（Task 5）、`execute`（Task 3）。
+- Produces: `CopilotState(TypedDict)`，键固定为 `request_id, thread_id, user_question, intent, sql_candidate, validation_result, execution_result, retry_count, analysis, final_answer, error`；`build_graph()` 返回 `compile(name="db-copilot")` 后的图，`invoke` 输入只需 `{"user_question": ..., "request_id": ..., "thread_id": ...}`。
+
+- [ ] **Step 1: 写 `state.py`**：TypedDict + 注释说明"节点只返回改动的键"。
+- [ ] **Step 2: 写 `graph.py`**：4 个节点函数内联；`parse_intent` 返回写死的 `{"task_type": "aggregation", ...}`，`generate_sql` 返回写死的多表聚合 SQL；`add_edge(START, "parse_intent")` 起、直线到 END。
+- [ ] **Step 3: 跑**
+
+Run: `uv run python -m app.agent.graph`
+Expected: 打印最终 state；`execution_result.row_count > 0`；`sql` 是真实执行的语句。
+
+- [ ] **Step 4: 验证"校验器确实挡在第一环"**：临时把写死 SQL 改成分号拼接，确认 `validation_result.ok is False` 且没有产生 `execution_result`，改回。
+- [ ] **Step 5: Commit** `feat(agent): first langgraph skeleton with deterministic nodes`
