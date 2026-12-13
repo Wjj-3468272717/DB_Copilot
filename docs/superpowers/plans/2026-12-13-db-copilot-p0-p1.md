@@ -183,3 +183,8 @@ Expected: 打印最终 state；`execution_result.row_count > 0`；`sql` 是真�
 
 - [ ] **Step 4: 验证"校验器确实挡在第一环"**：临时把写死 SQL 改成分号拼接，确认 `validation_result.ok is False` 且没有产生 `execution_result`，改回。
 - [ ] **Step 5: Commit** `feat(agent): first langgraph skeleton with deterministic nodes`
+
+**实现笔记**：
+- `validate_sql` 节点返回的 `validation_result.sql` 是**校验器重写过**的语句（补了 LIMIT、做了规范化），执行节点只认这一条；`sql_candidate.sql` 保留"模型原本想跑的"，两者刻意分开。
+- 重写会改变写法但不改变语义：`CURDATE() - INTERVAL 30 DAY` 会渲染成 `CURRENT_DATE - INTERVAL '30' DAY`。已实测 MySQL 8.0.46 接受，且结果一致（`2026-11-13`）。`IFNULL→COALESCE`、`LIMIT 5,10 → LIMIT 10 OFFSET 5` 同理，都是语义等价改写。
+- "校验失败不得执行"这一轮靠执行节点里的 `if` 兜住（测试 `test_execute_node_refuses_when_validation_failed` 钉死），I8 再抬成条件边——届时这个 if 会被删掉。
