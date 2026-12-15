@@ -205,3 +205,11 @@ Expected: 打印最终 state；`execution_result.row_count > 0`；`sql` 是真�
 eeds_clarification=true 的空候选；I8 用条件边正式短路。
 - **种子数据是快照**：日期在灌库那天固定，过了两天 "最近 30 天" 窗口会滑走（集成测试从 30 行变 28 行）。所以测试不绑定 CURDATE() 窗口；演示前若要新鲜的"最近30天"，重跑 scripts/db_init.ps1 -SqlFile scripts/sql/002_seed.sql。
 - 模型对"最近 30 天"的写法不唯一（INTERVAL 29 DAY + 上界 vs INTERVAL 30 DAY），都合法，它会把口径写进 ssumptions。
+
+### I8 条件边 + 追问短路
+- parse_intent 后接 dd_conditional_edges：clarification_needed → sk_clarification → END；否则 → generate_sql。
+- alidate_sql 后接条件边：ok → execute_sql；否则 → END。execute_sql 里的旧 if 已删除，节点只执行。
+- 路由函数 oute_after_parse / oute_after_validate 是纯判断，不改 state；失败说明由 validate_sql 写进 error 字段。
+- 条件边第三个参数是"标签 → 目标"映射表；"end": END 可以映射到结束节点。
+- generate_sql 里 I7 加的 clarification 内部短路已删除——这个决定现在只存在于边上，避免两处判断。
+- 追问路径的 state 只有 intent / final_answer 等，没有 sql_candidate / validation_result / execution_result（测试断言）。

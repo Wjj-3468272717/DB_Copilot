@@ -1,14 +1,20 @@
-"""第一张 LangGraph 图。
+"""DB Copilot 的工作流图。
 
-形状（这一轮是直线，没有分支、没有环）：
+形状（I8 起第一次出现分支）：
 
-    START → parse_intent → generate_sql → validate_sql → execute_sql → END
+                       ┌─ clarification_needed ─→ ask_clarification ─→ END
+    START → parse_intent ┤
+                       └─ 否则 ─→ generate_sql → validate_sql ─┐
+                                                              ├─ ok ─────→ execute_sql ─→ END
+                                                              └─ 不 ok ──→ END
 
-四个节点里，`parse_intent`（I6）和 `generate_sql`（I7）已经是真模型；
-`validate_sql` 和 `execute_sql` 从一开始就是真模块。
+两个"下一步去哪"的判断都写在**边**上（route_after_parse / route_after_validate），
+节点函数里不再藏 if。看一眼 draw_mermaid 的输出就知道所有可能的路径。
 
-后面几轮各自替换一个零件：
-    I8 → 把节点里那个 if 抬到图上，变成条件边     I9 → 加回边和重试上限
+节点们：
+    parse_intent  真模型（I6）      generate_sql  真模型（I7）
+    validate_sql  AST 校验器        execute_sql   只读执行器
+    ask_clarification  纯格式化
 """
 
 from __future__ import annotations
@@ -18,6 +24,7 @@ import uuid
 
 from langgraph.graph import END, START, StateGraph
 
+from app.agent.nodes.clarify import ask_clarification
 from app.agent.nodes.generate_sql import generate_sql
 from app.agent.nodes.parse_intent import parse_intent
 from app.agent.state import CopilotState
@@ -28,23 +35,19 @@ DEMO_QUESTION = "最近 30 天每天的商品发布成功率是多少？"
 
 
 # --------------------------------------------------------------------------
-# 节点：一个个普通函数。入参是当前 state，返回"要改的那几个键"。
+# 节点：入参 state，返回"要改的那几个键"
 # --------------------------------------------------------------------------
 
-# ① parse_intent、② generate_sql 都已经从 graph.py 搬到了 app/agent/nodes/ 下。
-#    图只认"一个可调用的函数"，不关心它住在哪个文件里——每次搬家只改一行 import，
-#    四个节点之间的边一条都没动。
-
-
 def validate_sql(state: CopilotState) -> dict:
-    """③ AST 校验。只有这里产出的 `sql` 才允许被执行。
+    """AST 校验。只有这里产出的 `sql` 才允许被执行。
 
-    注意 state 里的分工：sql_candidate 是"模型想执行的"，validation_result.sql 是
-    "程序允许执行的"。两者是有可能不一样的（校验器会补 LIMIT）。
+    state 里的分工：sql_candidate 是"模型想执行的"，validation_result.sql 是
+    "程序允许执行的"。两者可能不同（校验器会补 LIMIT）。
     """
     candidate = state.get("sql_candidate") or {}
     result = run_validator(candidate.get("sql", ""))
-    return {
+
+    update: dict = {
         "validation_result": {
             "ok": result.ok,
             "rule": result.rule,
@@ -52,27 +55,38 @@ def validate_sql(state: CopilotState) -> dict:
             "sql": result.sql,
         }
     }
+    if not result.ok:
+        # 只负责把失败原因写进 state，不负责决定去哪——去 END 是由边决定的
+        update["error"] = f"SQL 未通过校验（{result.rule}）：{result.message}"
+    return update
 
 
 def execute_sql(state: CopilotState) -> dict:
-    """④ 只执行校验通过的那条语句。
+    """只执行校验通过的那条语句。
 
-    这里有个 if：校验没过就直接返回错误，不去碰数据库。
-
-    这个 if 是"藏在节点里的控制流"——图上看不出有分支，只有读代码才知道。
-    I8 会把它抬到图上，变成一条真正的条件边（校验失败 → END），
-    那时候连"要不要进执行节点"都由图的形状决定，而不是由函数里的 if 决定。
+    这里没有 if 了：能不能走到这个节点，由 route_after_validate 那条边决定。
+    节点只做一件事——执行。
     """
-    validation = state.get("validation_result") or {}
-    if not validation.get("ok"):
-        return {
-            "error": f"SQL 未通过校验（{validation.get('rule')}），拒绝执行。",
-            "execution_result": None,
-        }
-
+    validation = state["validation_result"]
     result = run_query(validation["sql"])
     # mode="json" 把 datetime/Decimal 转成字符串，state 才能进 JSON / Langfuse
     return {"execution_result": result.model_dump(mode="json")}
+
+
+# --------------------------------------------------------------------------
+# 路由函数：只读 state、返回"下一步的标签"，不修改 state
+# --------------------------------------------------------------------------
+
+def route_after_parse(state: CopilotState) -> str:
+    intent = state.get("intent") or {}
+    if intent.get("clarification_needed"):
+        return "ask_clarification"
+    return "generate_sql"
+
+
+def route_after_validate(state: CopilotState) -> str:
+    validation = state.get("validation_result") or {}
+    return "execute_sql" if validation.get("ok") else "end"
 
 
 # --------------------------------------------------------------------------
@@ -83,14 +97,28 @@ def build_graph():
     builder = StateGraph(CopilotState)
 
     builder.add_node("parse_intent", parse_intent)
+    builder.add_node("ask_clarification", ask_clarification)
     builder.add_node("generate_sql", generate_sql)
     builder.add_node("validate_sql", validate_sql)
     builder.add_node("execute_sql", execute_sql)
 
     builder.add_edge(START, "parse_intent")
-    builder.add_edge("parse_intent", "generate_sql")
+
+    # 条件边：第三个参数是"标签 → 节点"的映射表。
+    # 路由函数返回标签，LangGraph 查表决定去哪；"end" 映射到 END 就是收工。
+    builder.add_conditional_edges(
+        "parse_intent",
+        route_after_parse,
+        {"ask_clarification": "ask_clarification", "generate_sql": "generate_sql"},
+    )
+    builder.add_edge("ask_clarification", END)
+
     builder.add_edge("generate_sql", "validate_sql")
-    builder.add_edge("validate_sql", "execute_sql")
+    builder.add_conditional_edges(
+        "validate_sql",
+        route_after_validate,
+        {"execute_sql": "execute_sql", "end": END},
+    )
     builder.add_edge("execute_sql", END)
 
     # name 会出现在 LangSmith/Langfuse 的轨迹里，起个稳定的名字，别以后改
@@ -105,32 +133,38 @@ graph = build_graph()
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
 
-    print("=== 图的结构（Mermaid，可以直接粘到支持 mermaid 的地方看）===")
+    print("=== 图的结构（Mermaid）===")
     print(graph.get_graph().draw_mermaid())
 
-    initial_state = {
-        "request_id": uuid.uuid4().hex,
-        "thread_id": "demo-thread",
-        "user_question": DEMO_QUESTION,
-        "retry_count": 0,
-    }
+    questions = [
+        ("正常路径", DEMO_QUESTION),
+        ("追问路径", "最近的情况怎么样？"),
+    ]
 
-    print("\n=== 输入 ===")
-    print(f"user_question: {initial_state['user_question']}")
+    for label, question in questions:
+        print("\n" + "=" * 72)
+        print(f"[{label}] 问：{question}")
 
-    final_state = graph.invoke(initial_state)
+        final_state = graph.invoke(
+            {
+                "request_id": uuid.uuid4().hex,
+                "thread_id": "demo-thread",
+                "user_question": question,
+                "retry_count": 0,
+            }
+        )
 
-    print("\n=== 输出：state 里有什么 ===")
-    print("keys:", sorted(k for k in final_state if final_state[k] is not None))
-    print("\nintent:", final_state["intent"])
+        print("state 里非空的键:", sorted(k for k in final_state if final_state[k] is not None))
+        print("intent.task_type:", final_state["intent"]["task_type"],
+              " clarification_needed:", final_state["intent"]["clarification_needed"])
 
-    validation = final_state["validation_result"]
-    print(f"\n校验: ok={validation['ok']} rule={validation['rule']}")
-    print("执行用的 SQL（校验器补过 LIMIT）:")
-    print("  " + validation["sql"].replace("\n", "\n  "))
-
-    execution = final_state["execution_result"]
-    print(f"\n执行: 成功={execution['success']} 行数={execution['row_count']} 耗时={execution['elapsed_ms']}ms")
-    print("前 5 行:")
-    for row in execution["rows"][:5]:
-        print("  ", row)
+        if final_state.get("final_answer"):
+            print("final_answer:\n" + final_state["final_answer"])
+        if final_state.get("validation_result"):
+            validation = final_state["validation_result"]
+            print(f"校验: ok={validation['ok']} rule={validation['rule']}")
+        if final_state.get("execution_result"):
+            execution = final_state["execution_result"]
+            print(f"执行: 成功={execution['success']} 行数={execution['row_count']} 耗时={execution['elapsed_ms']}ms")
+            for row in execution["rows"][:3]:
+                print("  ", row)

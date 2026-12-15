@@ -39,20 +39,6 @@ def _structured_llm():
 def generate_sql(state: CopilotState) -> dict:
     intent = state.get("intent") or {}
 
-    # 意图解析已经说了「需要追问」：不调模型、不写 SQL，直接把决定交给下一步。
-    # I8 会在图上加一条条件边，走到这里时直接去 END；在那之前这里先短路成一个空候选。
-    if intent.get("clarification_needed"):
-        return {
-            "schema_context": None,
-            "sql_candidate": {
-                "sql": "",
-                "explanation": "",
-                "tables_used": [],
-                "assumptions": [],
-                "needs_clarification": True,
-            },
-        }
-
     schema_text = load_schema_text()
 
     user_message = (

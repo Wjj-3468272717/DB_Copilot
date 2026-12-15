@@ -1,18 +1,22 @@
-"""图的集成测试：真跑一次 invoke，确认 state 流转和"校验不过就不执行"。
+"""图的集成测试：真跑 invoke，确认分支走向和 state 流转。
 
-注意：端到端测试里 `parse_intent` 被换成了假实现（见 `_fake_llm` fixture）。
-真实模型调用放在 `test_parse_intent_with_real_llm`，默认跳过（要花钱、且结果不确定），
-用 `$env:RUN_LLM_TESTS=1` 才跑。
+- 端到端测试里模型被换成假实现（_install_fake_intent / _install_fake_sql）；
+- 真实模型调用单独一条，`RUN_LLM_TESTS=1` 才跑。
 
-这不是作弊：图里唯一的外部依赖就是模型，把它换掉之后，
-"state 怎么流、边怎么走、校验拦不拦得住" 才能稳定地测。
+为什么可以换模型：图里唯一的外部 IO 就是模型。把它固定住，
+"分支走不走、state 对不对、校验拦不拦得住"才能稳定地测。
 """
 
 import os
 
 import pytest
 
-from app.agent.graph import DEMO_QUESTION, execute_sql, graph
+from app.agent.graph import (
+    DEMO_QUESTION,
+    graph,
+    route_after_parse,
+    route_after_validate,
+)
 from app.agent.nodes import generate_sql as generate_sql_module
 from app.agent.nodes import parse_intent as parse_intent_module
 from app.core.config import settings
@@ -38,37 +42,49 @@ def _require_db():
         pytest.skip(f"MySQL 不可用，先运行 scripts/db_init.ps1：{exc}")
 
 
-@pytest.fixture
-def _fake_llm(monkeypatch):
-    """把两个"调用模型"的地方都换成固定返回，图本身一行都不用改。"""
-
-    class _FakeIntent:
+def _install_fake_intent(monkeypatch, intent: QueryIntent) -> None:
+    class _Fake:
         def invoke(self, messages):
-            return QueryIntent(
-                task_type="aggregation",
-                entities=["publish_attempts"],
-                metrics=["发布成功率"],
-                dimensions=["日期"],
-                time_range="最近30天",
-            )
+            return intent
 
-    class _FakeSQL:
+    monkeypatch.setattr(parse_intent_module, "_structured_llm", lambda: _Fake())
+
+
+def _install_fake_sql(monkeypatch, candidate: SQLCandidate) -> None:
+    class _Fake:
         def invoke(self, messages):
-            return SQLCandidate(
-                # 故意不带 CURDATE() 过滤：这张测试只验证"图能跑通、能查出数据"，
-                # 不应该因为种子数据放了两天就变红。带日期窗口的问题留给真实模型的手动验收。
-                sql=(
-                    "SELECT DATE(attempted_at) AS day, COUNT(*) AS attempts "
-                    "FROM publish_attempts "
-                    "GROUP BY day ORDER BY day"
-                ),
-                explanation="按天统计发布尝试数",
-                tables_used=["publish_attempts"],
-            )
+            return candidate
 
-    monkeypatch.setattr(parse_intent_module, "_structured_llm", lambda: _FakeIntent())
-    monkeypatch.setattr(generate_sql_module, "_structured_llm", lambda: _FakeSQL())
+    monkeypatch.setattr(generate_sql_module, "_structured_llm", lambda: _Fake())
 
+
+def _invoke(question: str) -> dict:
+    return graph.invoke(
+        {
+            "request_id": "test-request",
+            "thread_id": "test-thread",
+            "user_question": question,
+            "retry_count": 0,
+        }
+    )
+
+
+# ------------------------------------------------------------ 路由函数（纯判断）
+
+def test_route_after_parse():
+    assert route_after_parse({"intent": {"clarification_needed": True}}) == "ask_clarification"
+    assert route_after_parse({"intent": {"clarification_needed": False}}) == "generate_sql"
+    assert route_after_parse({}) == "generate_sql"
+
+
+def test_route_after_validate():
+    assert route_after_validate({"validation_result": {"ok": True}}) == "execute_sql"
+    assert route_after_validate({"validation_result": {"ok": False}}) == "end"
+    # 没有校验结果就绝不能执行（fail closed）
+    assert route_after_validate({}) == "end"
+
+
+# ------------------------------------------------------------ 走图
 
 def test_schema_context_comes_from_database_metadata():
     """schema 文本不是手写的，是从 information_schema 读的，5 张表和外键都要在。"""
@@ -77,19 +93,35 @@ def test_schema_context_comes_from_database_metadata():
     for table in ("merchants", "products", "publish_attempts", "orders", "order_items"):
         assert f"### {table}" in text
     assert "products.merchant_id → merchants.id" in text
-    assert "- city varchar(32) NOT NULL — 所在城市" in text  # 字段注释也进来了
+    assert "- city varchar(32) NOT NULL — 所在城市" in text
 
 
-def test_graph_runs_end_to_end(_fake_llm):
-    """四个节点走完，state 里应该同时有 intent / 校验结果 / 真数据。"""
-    final_state = graph.invoke(
-        {
-            "request_id": "test-request",
-            "thread_id": "test-thread",
-            "user_question": DEMO_QUESTION,
-            "retry_count": 0,
-        }
+def test_graph_runs_end_to_end(monkeypatch):
+    """正常路径：解析 → 生成 → 校验 → 执行，state 里同时有 intent / 校验 / 真数据。"""
+    _install_fake_intent(
+        monkeypatch,
+        QueryIntent(
+            task_type="aggregation",
+            entities=["publish_attempts"],
+            metrics=["发布成功率"],
+            dimensions=["日期"],
+            time_range="最近30天",
+        ),
     )
+    _install_fake_sql(
+        monkeypatch,
+        SQLCandidate(
+            # 不带 CURDATE() 过滤：这张测试只验证"图能跑通"，不该因为种子放了两天就变红
+            sql=(
+                "SELECT DATE(attempted_at) AS day, COUNT(*) AS attempts "
+                "FROM publish_attempts GROUP BY day ORDER BY day"
+            ),
+            explanation="按天统计发布尝试数",
+            tables_used=["publish_attempts"],
+        ),
+    )
+
+    final_state = _invoke(DEMO_QUESTION)
 
     assert final_state["intent"]["task_type"] == "aggregation"
     assert final_state["validation_result"]["ok"] is True
@@ -101,24 +133,40 @@ def test_graph_runs_end_to_end(_fake_llm):
     assert "day" in execution["columns"]
 
 
-def test_execute_node_refuses_when_validation_failed():
-    """校验没过的 SQL，执行节点必须连数据库都不碰。
+def test_graph_asks_instead_of_guessing(monkeypatch):
+    """追问路径：意图说"要追问"，图直接去 ask_clarification，不生成 SQL、不查库。"""
+    _install_fake_intent(
+        monkeypatch,
+        QueryIntent(
+            task_type="unknown",
+            clarification_needed=True,
+            missing_information=["时间范围不明确", "指标口径未指定"],
+        ),
+    )
 
-    I8 会把这个 if 抬到图上变成条件边；在那之前，这条测试就是护栏。
-    """
-    result = execute_sql({"validation_result": {"ok": False, "rule": "multi_statement"}})
+    final_state = _invoke("最近的情况怎么样？")
 
-    assert result["execution_result"] is None
-    assert "拒绝执行" in result["error"]
+    assert "时间范围不明确" in final_state["final_answer"]
+    assert "指标口径未指定" in final_state["final_answer"]
+    assert final_state.get("sql_candidate") is None
+    assert final_state.get("validation_result") is None
+    assert final_state.get("execution_result") is None
 
 
-def test_execute_node_refuses_when_validation_missing():
-    """state 里根本没有校验结果时，也必须拒绝（fail closed）。"""
-    result = execute_sql({})
+def test_graph_stops_when_validation_fails(monkeypatch):
+    """拒绝路径：模型写了危险 SQL，校验不过，图在 validate_sql 后直接结束，不执行。"""
+    _install_fake_intent(monkeypatch, QueryIntent(task_type="aggregation"))
+    _install_fake_sql(monkeypatch, SQLCandidate(sql="DELETE FROM merchants"))
 
-    assert result["execution_result"] is None
-    assert result["error"]
+    final_state = _invoke("把商家都删了吧")
 
+    assert final_state["validation_result"]["ok"] is False
+    assert final_state["validation_result"]["rule"] == "not_select"
+    assert final_state["error"]
+    assert final_state.get("execution_result") is None
+
+
+# ------------------------------------------------------------ 真实模型（按需）
 
 @pytest.mark.skipif(
     os.getenv("RUN_LLM_TESTS") != "1",
