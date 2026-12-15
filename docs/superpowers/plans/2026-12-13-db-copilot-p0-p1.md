@@ -188,3 +188,20 @@ Expected: 打印最终 state；`execution_result.row_count > 0`；`sql` 是真�
 - `validate_sql` 节点返回的 `validation_result.sql` 是**校验器重写过**的语句（补了 LIMIT、做了规范化），执行节点只认这一条；`sql_candidate.sql` 保留"模型原本想跑的"，两者刻意分开。
 - 重写会改变写法但不改变语义：`CURDATE() - INTERVAL 30 DAY` 会渲染成 `CURRENT_DATE - INTERVAL '30' DAY`。已实测 MySQL 8.0.46 接受，且结果一致（`2026-11-13`）。`IFNULL→COALESCE`、`LIMIT 5,10 → LIMIT 10 OFFSET 5` 同理，都是语义等价改写。
 - "校验失败不得执行"这一轮靠执行节点里的 `if` 兜住（测试 `test_execute_node_refuses_when_validation_failed` 钉死），I8 再抬成条件边——届时这个 if 会被删掉。
+
+---
+
+## 后续轮次实现笔记（I6–I7）
+
+### I6 意图解析接真模型
+- 节点签名不变，只换函数体；graph.py 仅改一行 import。Prompt 外置到 pp/agent/prompts/intent_parser.txt。
+- QueryIntent 的字段 description 会被写进 JSON Schema 发给模型，属于 prompt 的一部分。
+- 测试里用 monkeypatch 替换 _structured_llm，端到端测试不调真实模型；真实调用单独一条，用 RUN_LLM_TESTS=1 开启。
+- 模型偶尔把 	ime_range 填成空字符串 ''，I7 已用 field_validator 归一成 None。
+
+### I7 SQL 生成接真模型
+- schema 文本由 pp/rag/schema_loader.py 从 information_schema（TABLES / COLUMNS / KEY_COLUMN_USAGE）实时读取渲染，不手写，避免与库漂移。
+- 意图里 clarification_needed=true 时 generate_sql 不调模型，直接返回 
+eeds_clarification=true 的空候选；I8 用条件边正式短路。
+- **种子数据是快照**：日期在灌库那天固定，过了两天 "最近 30 天" 窗口会滑走（集成测试从 30 行变 28 行）。所以测试不绑定 CURDATE() 窗口；演示前若要新鲜的"最近30天"，重跑 scripts/db_init.ps1 -SqlFile scripts/sql/002_seed.sql。
+- 模型对"最近 30 天"的写法不唯一（INTERVAL 29 DAY + 上界 vs INTERVAL 30 DAY），都合法，它会把口径写进 ssumptions。

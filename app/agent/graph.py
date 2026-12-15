@@ -4,11 +4,10 @@
 
     START → parse_intent → generate_sql → validate_sql → execute_sql → END
 
-四个节点里，`parse_intent` 已经是真模型（I6），`generate_sql` 仍是**写死的常量**（I7 替换）；
+四个节点里，`parse_intent`（I6）和 `generate_sql`（I7）已经是真模型；
 `validate_sql` 和 `execute_sql` 从一开始就是真模块。
 
 后面几轮各自替换一个零件：
-    I7 → generate_sql 换成真模型
     I8 → 把节点里那个 if 抬到图上，变成条件边     I9 → 加回边和重试上限
 """
 
@@ -19,6 +18,7 @@ import uuid
 
 from langgraph.graph import END, START, StateGraph
 
+from app.agent.nodes.generate_sql import generate_sql
 from app.agent.nodes.parse_intent import parse_intent
 from app.agent.state import CopilotState
 from app.sql.executor import execute as run_query
@@ -31,34 +31,9 @@ DEMO_QUESTION = "最近 30 天每天的商品发布成功率是多少？"
 # 节点：一个个普通函数。入参是当前 state，返回"要改的那几个键"。
 # --------------------------------------------------------------------------
 
-# ① parse_intent 已经从 graph.py 搬到了 app/agent/nodes/parse_intent.py。
-#    图只认"一个可调用的函数"，不关心它住在哪个文件里——所以这次搬家只改了上面那行 import，
+# ① parse_intent、② generate_sql 都已经从 graph.py 搬到了 app/agent/nodes/ 下。
+#    图只认"一个可调用的函数"，不关心它住在哪个文件里——每次搬家只改一行 import，
 #    四个节点之间的边一条都没动。
-
-
-def generate_sql(state: CopilotState) -> dict:
-    """② 意图 → SQL 候选。
-
-    I5 里写死这条 SQL；I7 会让模型根据 intent + schema 生成它。
-    注意 SQL 里没用 LIMIT：校验器会补上 200。
-    """
-    return {
-        "sql_candidate": {
-            "sql": (
-                "SELECT DATE(attempted_at) AS day, "
-                "       COUNT(*) AS attempts, "
-                "       SUM(success) AS success_count, "
-                "       ROUND(AVG(success) * 100, 1) AS success_rate_pct "
-                "FROM publish_attempts "
-                "WHERE attempted_at >= CURDATE() - INTERVAL 30 DAY "
-                "GROUP BY day "
-                "ORDER BY day"
-            ),
-            "explanation": "按天统计发布尝试总数、成功数与成功率",
-            "tables_used": ["publish_attempts"],
-            "assumptions": ["成功率的分子是 success=1 的尝试次数"],
-        }
-    }
 
 
 def validate_sql(state: CopilotState) -> dict:

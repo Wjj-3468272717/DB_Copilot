@@ -13,9 +13,11 @@ import os
 import pytest
 
 from app.agent.graph import DEMO_QUESTION, execute_sql, graph
+from app.agent.nodes import generate_sql as generate_sql_module
 from app.agent.nodes import parse_intent as parse_intent_module
 from app.core.config import settings
-from app.models.schemas import QueryIntent
+from app.models.schemas import QueryIntent, SQLCandidate
+from app.rag.schema_loader import load_schema_text
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -38,9 +40,9 @@ def _require_db():
 
 @pytest.fixture
 def _fake_llm(monkeypatch):
-    """把"调用模型"换成"返回固定意图"，图本身一行都不用改。"""
+    """把两个"调用模型"的地方都换成固定返回，图本身一行都不用改。"""
 
-    class _FakeStructured:
+    class _FakeIntent:
         def invoke(self, messages):
             return QueryIntent(
                 task_type="aggregation",
@@ -50,7 +52,32 @@ def _fake_llm(monkeypatch):
                 time_range="最近30天",
             )
 
-    monkeypatch.setattr(parse_intent_module, "_structured_llm", lambda: _FakeStructured())
+    class _FakeSQL:
+        def invoke(self, messages):
+            return SQLCandidate(
+                # 故意不带 CURDATE() 过滤：这张测试只验证"图能跑通、能查出数据"，
+                # 不应该因为种子数据放了两天就变红。带日期窗口的问题留给真实模型的手动验收。
+                sql=(
+                    "SELECT DATE(attempted_at) AS day, COUNT(*) AS attempts "
+                    "FROM publish_attempts "
+                    "GROUP BY day ORDER BY day"
+                ),
+                explanation="按天统计发布尝试数",
+                tables_used=["publish_attempts"],
+            )
+
+    monkeypatch.setattr(parse_intent_module, "_structured_llm", lambda: _FakeIntent())
+    monkeypatch.setattr(generate_sql_module, "_structured_llm", lambda: _FakeSQL())
+
+
+def test_schema_context_comes_from_database_metadata():
+    """schema 文本不是手写的，是从 information_schema 读的，5 张表和外键都要在。"""
+    text = load_schema_text()
+
+    for table in ("merchants", "products", "publish_attempts", "orders", "order_items"):
+        assert f"### {table}" in text
+    assert "products.merchant_id → merchants.id" in text
+    assert "- city varchar(32) NOT NULL — 所在城市" in text  # 字段注释也进来了
 
 
 def test_graph_runs_end_to_end(_fake_llm):
@@ -70,7 +97,7 @@ def test_graph_runs_end_to_end(_fake_llm):
 
     execution = final_state["execution_result"]
     assert execution["success"] is True
-    assert execution["row_count"] == 30  # 最近 30 天，每天一行
+    assert execution["row_count"] == 30  # 种子覆盖 30 个不同日期，与今天是哪天无关
     assert "day" in execution["columns"]
 
 

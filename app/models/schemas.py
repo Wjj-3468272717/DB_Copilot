@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 TaskType = Literal[
     "aggregation",  # 聚合统计：多少、多少天、成功率
@@ -58,4 +58,34 @@ class QueryIntent(BaseModel):
     clarification_needed: bool = Field(
         default=False,
         description="关键条件缺失、直接生成 SQL 会靠猜时为 true",
+    )
+
+    @field_validator("time_range", mode="before")
+    @classmethod
+    def _blank_time_range_to_none(cls, value):
+        """模型偶尔会返回空字符串而不是 null；归一成 None，下游少一个空字段。"""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+
+class SQLCandidate(BaseModel):
+    """SQL 生成节点的输出（spec §4.3）。
+
+    `sql` 是候选，不是命令：它必须再经过 validator 才能被执行。
+    """
+
+    sql: str = Field(description="一条 MySQL 只读 SELECT；信息不足时留空字符串")
+    explanation: str = Field(default="", description="这条 SQL 在算什么，一句中文")
+    tables_used: list[str] = Field(
+        default_factory=list,
+        description="实际用到的表名，只能来自给定的表结构",
+    )
+    assumptions: list[str] = Field(
+        default_factory=list,
+        description="为了把问题写清楚而做的口径假设",
+    )
+    needs_clarification: bool = Field(
+        default=False,
+        description="信息不足、无法写出可靠 SQL 时为 true",
     )
