@@ -222,3 +222,11 @@ eeds_clarification=true 的空候选；I8 用条件边正式短路。
 - 执行成功时 execute_sql 把 error 清成 None，避免重试成功后残留旧错误。
 - 实测：SELECT attempt_date ... 执行报 missing_column，修复器改为 DATE(attempted_at) AS attempt_date ...，etry_count=1。
 - 环境提醒：集成测试依赖 Docker  Desktop 的 mp-mysql 容器；容器没起时整组测试是 **skipped** 而不是 failed，看到大量 skipped 要先启动 docker start mp-mysql。
+
+### I10 结果分析与成答
+- 新增 pp/agent/nodes/format_answer.py + prompts/answer.txt，AnswerDraft（calculations / interpretation / limitations）。
+- 四段式：查询结果（程序用 execution_result 渲染 markdown 表，模型碰不到）→ 计算结果 / 分析解释 / 假设与限制（模型写，程序追加确定性限制）。
+- 确定性追加：行数触顶提示、样本截断（>50 行）、SQL 生成时的 assumptions、相对时间基准说明。
+- 空结果不调模型：直接输出"0 行，不能据此断定业务上不存在"。
+- 失败路径（校验拒绝 / 重试耗尽 / 不可重试）走确定性 【查询失败】 文案，不调模型。
+- graph 路由改为：validate 失败 / 执行成功 / error 终止 都汇入 ormat_answer → END；sk_clarification 保持自产 inal_answer → END。

@@ -89,3 +89,25 @@ class SQLCandidate(BaseModel):
         default=False,
         description="信息不足、无法写出可靠 SQL 时为 true",
     )
+
+
+class AnswerDraft(BaseModel):
+    """结论文本草稿（spec §4.7）。
+
+    模型只负责"计算结果 / 分析解释 / 假设与限制"三段；
+    "查询结果"那一段由程序直接从 execution_result 渲染，模型碰不到——
+    这样"编造查询结果"在结构上就不可能发生。
+    """
+
+    calculations: list[str] = Field(
+        default_factory=list,
+        description="基于查询结果做的确定性计算（求和、平均、占比、排序、极值等），每条一句，只引用结果里真实出现的数字",
+    )
+    interpretation: str = Field(
+        default="",
+        description="分析解释：数据说明了什么。区分数据事实与可能原因，不得把相关性说成因果",
+    )
+    limitations: list[str] = Field(
+        default_factory=list,
+        description="数据范围、口径、缺失字段等限制",
+    )

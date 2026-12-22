@@ -20,11 +20,12 @@ from app.agent.graph import (
     route_after_validate,
 )
 from app.agent.nodes import revise_sql as revise_sql_module
+from app.agent.nodes import format_answer as format_answer_module
 from app.agent.nodes import generate_sql as generate_sql_module
 from app.agent.nodes import parse_intent as parse_intent_module
 from app.agent.nodes.analyze_error import MAX_RETRIES
 from app.core.config import settings
-from app.models.schemas import QueryIntent, SQLCandidate
+from app.models.schemas import AnswerDraft, QueryIntent, SQLCandidate
 from app.rag.schema_loader import load_schema_text
 
 
@@ -70,6 +71,20 @@ def _install_fake_revise(monkeypatch, candidate: SQLCandidate) -> None:
     monkeypatch.setattr(revise_sql_module, "_structured_llm", lambda: _Fake())
 
 
+def _install_fake_answer(monkeypatch, draft: AnswerDraft | None = None) -> None:
+    draft = draft or AnswerDraft(
+        calculations=["共 30 个日期，每天一行"],
+        interpretation="最近 30 天发布成功率有波动。",
+        limitations=["仅基于当前快照数据"],
+    )
+
+    class _Fake:
+        def invoke(self, messages):
+            return draft
+
+    monkeypatch.setattr(format_answer_module, "_structured_llm", lambda: _Fake())
+
+
 def _invoke(question: str) -> dict:
     return graph.invoke(
         {
@@ -91,13 +106,13 @@ def test_route_after_parse():
 
 def test_route_after_validate():
     assert route_after_validate({"validation_result": {"ok": True}}) == "execute_sql"
-    assert route_after_validate({"validation_result": {"ok": False}}) == "end"
+    assert route_after_validate({"validation_result": {"ok": False}}) == "format_answer"
     # 没有校验结果就绝不能执行（fail closed）
-    assert route_after_validate({}) == "end"
+    assert route_after_validate({}) == "format_answer"
 
 
 def test_route_after_execute():
-    assert route_after_execute({"execution_result": {"success": True}}) == "end"
+    assert route_after_execute({"execution_result": {"success": True}}) == "format_answer"
     assert route_after_execute({"execution_result": {"success": False}}) == "analyze_error"
     assert route_after_execute({}) == "analyze_error"
 
@@ -107,10 +122,10 @@ def test_route_after_error_only_retries_retryable_and_under_limit():
     assert route_after_error({**retryable, "retry_count": 0}) == "revise_sql"
     assert route_after_error({**retryable, "retry_count": MAX_RETRIES - 1}) == "revise_sql"
     # 到上限就必须停：这是环的出口
-    assert route_after_error({**retryable, "retry_count": MAX_RETRIES}) == "end"
+    assert route_after_error({**retryable, "retry_count": MAX_RETRIES}) == "format_answer"
 
     timeout = {"execution_result": {"success": False, "error_code": "timeout"}}
-    assert route_after_error({**timeout, "retry_count": 0}) == "end"
+    assert route_after_error({**timeout, "retry_count": 0}) == "format_answer"
 
 
 # ------------------------------------------------------------ 走图
@@ -149,6 +164,7 @@ def test_graph_runs_end_to_end(monkeypatch):
             tables_used=["publish_attempts"],
         ),
     )
+    _install_fake_answer(monkeypatch)
 
     final_state = _invoke(DEMO_QUESTION)
 
@@ -160,6 +176,11 @@ def test_graph_runs_end_to_end(monkeypatch):
     assert execution["success"] is True
     assert execution["row_count"] == 30  # 种子覆盖 30 个不同日期，与今天是哪天无关
     assert "day" in execution["columns"]
+
+    answer = final_state["final_answer"]
+    for section in ("【查询结果】", "【计算结果】", "【分析解释】", "【假设与限制】"):
+        assert section in answer
+    assert "查询成功，返回 30 行" in answer
 
 
 def test_graph_asks_instead_of_guessing(monkeypatch):
@@ -193,6 +214,8 @@ def test_graph_stops_when_validation_fails(monkeypatch):
     assert final_state["validation_result"]["rule"] == "not_select"
     assert final_state["error"]
     assert final_state.get("execution_result") is None
+    assert final_state["final_answer"].startswith("【查询失败】")
+    assert "not_select" in final_state["final_answer"]
 
 
 def test_graph_retries_and_succeeds(monkeypatch):
@@ -213,6 +236,7 @@ def test_graph_retries_and_succeeds(monkeypatch):
             tables_used=["publish_attempts"],
         ),
     )
+    _install_fake_answer(monkeypatch)
 
     final_state = _invoke("最近 30 天每天的商品发布成功率是多少？")
 
@@ -237,6 +261,54 @@ def test_graph_stops_after_max_retries(monkeypatch):
     assert final_state["execution_result"]["error_code"] == "missing_column"
     assert "任务结束" in final_state["error"]
     assert "自动修正 2 次" in final_state["error"]
+    assert final_state["final_answer"].startswith("【查询失败】")
+
+
+def test_format_answer_empty_result_does_not_call_model(monkeypatch):
+    """空结果：如实说没查到，不调模型，不说"业务上不存在"。"""
+    _install_fake_intent(monkeypatch, QueryIntent(task_type="aggregation"))
+    _install_fake_sql(
+        monkeypatch,
+        SQLCandidate(sql="SELECT id FROM merchants WHERE city = '不存在的城市'"),
+    )
+
+    class _Boom:
+        def invoke(self, messages):
+            raise AssertionError("空结果不应该调用模型")
+
+    monkeypatch.setattr(format_answer_module, "_structured_llm", lambda: _Boom())
+
+    final_state = _invoke("不存在的城市有多少商家？")
+
+    assert final_state["execution_result"]["success"] is True
+    assert final_state["execution_result"]["row_count"] == 0
+    assert "0 行" in final_state["final_answer"]
+    assert "不能据此断定业务上不存在" in final_state["final_answer"]
+
+
+def test_format_answer_notes_row_limit_and_assumptions(monkeypatch):
+    """达到行数上限、SQL 口径假设，都要以确定性文案出现在答案里。"""
+    from app.agent.nodes.format_answer import format_answer
+
+    _install_fake_answer(monkeypatch)
+    state = {
+        "user_question": "所有订单",
+        "validation_result": {"ok": True},
+        "execution_result": {
+            "success": True,
+            "columns": ["id"],
+            "rows": [{"id": 1}, {"id": 2}, {"id": 3}],
+            "row_count": settings.sql_row_limit,
+            "elapsed_ms": 5,
+        },
+        "sql_candidate": {"sql": "SELECT id FROM orders", "assumptions": ["示例假设"]},
+    }
+
+    answer = format_answer(state)["final_answer"]
+
+    assert "达到上限" in answer
+    assert "口径假设：示例假设" in answer
+    assert "仅展示前" in answer
 
 
 # ------------------------------------------------------------ 真实模型（按需）
