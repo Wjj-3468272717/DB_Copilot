@@ -14,11 +14,15 @@ import pytest
 from app.agent.graph import (
     DEMO_QUESTION,
     graph,
+    route_after_error,
+    route_after_execute,
     route_after_parse,
     route_after_validate,
 )
+from app.agent.nodes import revise_sql as revise_sql_module
 from app.agent.nodes import generate_sql as generate_sql_module
 from app.agent.nodes import parse_intent as parse_intent_module
+from app.agent.nodes.analyze_error import MAX_RETRIES
 from app.core.config import settings
 from app.models.schemas import QueryIntent, SQLCandidate
 from app.rag.schema_loader import load_schema_text
@@ -58,6 +62,14 @@ def _install_fake_sql(monkeypatch, candidate: SQLCandidate) -> None:
     monkeypatch.setattr(generate_sql_module, "_structured_llm", lambda: _Fake())
 
 
+def _install_fake_revise(monkeypatch, candidate: SQLCandidate) -> None:
+    class _Fake:
+        def invoke(self, messages):
+            return candidate
+
+    monkeypatch.setattr(revise_sql_module, "_structured_llm", lambda: _Fake())
+
+
 def _invoke(question: str) -> dict:
     return graph.invoke(
         {
@@ -82,6 +94,23 @@ def test_route_after_validate():
     assert route_after_validate({"validation_result": {"ok": False}}) == "end"
     # 没有校验结果就绝不能执行（fail closed）
     assert route_after_validate({}) == "end"
+
+
+def test_route_after_execute():
+    assert route_after_execute({"execution_result": {"success": True}}) == "end"
+    assert route_after_execute({"execution_result": {"success": False}}) == "analyze_error"
+    assert route_after_execute({}) == "analyze_error"
+
+
+def test_route_after_error_only_retries_retryable_and_under_limit():
+    retryable = {"execution_result": {"success": False, "error_code": "missing_column"}}
+    assert route_after_error({**retryable, "retry_count": 0}) == "revise_sql"
+    assert route_after_error({**retryable, "retry_count": MAX_RETRIES - 1}) == "revise_sql"
+    # 到上限就必须停：这是环的出口
+    assert route_after_error({**retryable, "retry_count": MAX_RETRIES}) == "end"
+
+    timeout = {"execution_result": {"success": False, "error_code": "timeout"}}
+    assert route_after_error({**timeout, "retry_count": 0}) == "end"
 
 
 # ------------------------------------------------------------ 走图
@@ -164,6 +193,50 @@ def test_graph_stops_when_validation_fails(monkeypatch):
     assert final_state["validation_result"]["rule"] == "not_select"
     assert final_state["error"]
     assert final_state.get("execution_result") is None
+
+
+def test_graph_retries_and_succeeds(monkeypatch):
+    """第一次执行因字段名错误失败，修正一次后成功：retry_count 应为 1，错误被清空。"""
+    _install_fake_intent(monkeypatch, QueryIntent(task_type="aggregation"))
+    _install_fake_sql(
+        monkeypatch,
+        SQLCandidate(sql="SELECT no_such_column FROM publish_attempts"),
+    )
+    _install_fake_revise(
+        monkeypatch,
+        SQLCandidate(
+            sql=(
+                "SELECT DATE(attempted_at) AS day, COUNT(*) AS attempts "
+                "FROM publish_attempts GROUP BY day ORDER BY day"
+            ),
+            explanation="修正字段名，按天统计",
+            tables_used=["publish_attempts"],
+        ),
+    )
+
+    final_state = _invoke("最近 30 天每天的商品发布成功率是多少？")
+
+    assert final_state["retry_count"] == 1
+    assert final_state["execution_result"]["success"] is True
+    assert final_state["execution_result"]["row_count"] == 30
+    assert final_state["validation_result"]["ok"] is True
+    assert final_state.get("error") is None
+    assert "no_such_column" not in final_state["sql_candidate"]["sql"]
+
+
+def test_graph_stops_after_max_retries(monkeypatch):
+    """修正器一直改不对：到上限必须停，不能无限循环。"""
+    _install_fake_intent(monkeypatch, QueryIntent(task_type="aggregation"))
+    _install_fake_sql(monkeypatch, SQLCandidate(sql="SELECT no_such_column FROM publish_attempts"))
+    _install_fake_revise(monkeypatch, SQLCandidate(sql="SELECT still_wrong FROM publish_attempts"))
+
+    final_state = _invoke("最近 30 天每天的商品发布成功率是多少？")
+
+    assert final_state["retry_count"] == MAX_RETRIES
+    assert final_state["execution_result"]["success"] is False
+    assert final_state["execution_result"]["error_code"] == "missing_column"
+    assert "任务结束" in final_state["error"]
+    assert "自动修正 2 次" in final_state["error"]
 
 
 # ------------------------------------------------------------ 真实模型（按需）

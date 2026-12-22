@@ -213,3 +213,12 @@ eeds_clarification=true 的空候选；I8 用条件边正式短路。
 - 条件边第三个参数是"标签 → 目标"映射表；"end": END 可以映射到结束节点。
 - generate_sql 里 I7 加的 clarification 内部短路已删除——这个决定现在只存在于边上，避免两处判断。
 - 追问路径的 state 只有 intent / final_answer 等，没有 sql_candidate / validation_result / execution_result（测试断言）。
+
+### I9 错误闭环 + 回边
+- 图：execute_sql →(失败) analyze_error →(可修且 <2 次) revise_sql → validate_sql（回边），成功或到上限 → END。
+- MAX_RETRIES = 2、RETRYABLE_CODES = {syntax_error, missing_column, missing_table} 定义在 nalyze_error.py；环的出口是 oute_after_error 对 etry_count 的检查。
+- evise_sql 每次调用 etry_count + 1，并清空 execution_result 与 error；修正后的 SQL 必须重新过完整 alidate_sql。
+- 校验拒绝（validator 拦截）不进重试，直接 END（spec §4.6：校验拒绝 → 安全错误，不执行）。
+- 执行成功时 execute_sql 把 error 清成 None，避免重试成功后残留旧错误。
+- 实测：SELECT attempt_date ... 执行报 missing_column，修复器改为 DATE(attempted_at) AS attempt_date ...，etry_count=1。
+- 环境提醒：集成测试依赖 Docker  Desktop 的 mp-mysql 容器；容器没起时整组测试是 **skipped** 而不是 failed，看到大量 skipped 要先启动 docker start mp-mysql。

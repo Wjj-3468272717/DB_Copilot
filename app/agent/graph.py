@@ -1,20 +1,24 @@
 """DB Copilot 的工作流图。
 
-形状（I8 起第一次出现分支）：
+形状（I9 起第一次出现"环"）：
 
                        ┌─ clarification_needed ─→ ask_clarification ─→ END
     START → parse_intent ┤
                        └─ 否则 ─→ generate_sql → validate_sql ─┐
-                                                              ├─ ok ─────→ execute_sql ─→ END
-                                                              └─ 不 ok ──→ END
+                                                              ├─ ok ─→ execute_sql ─┐
+                                                              └─ 不 ok ─→ END        │
+                                                                                     ├─ 成功 ─→ END
+                                                                                     └─ 失败 ─→ analyze_error ─┐
+                                                                                                               ├─ 可重试且 <2 次 ─→ revise_sql ─→ validate_sql（回边）
+                                                                                                               └─ 否则 ─→ END
 
-两个"下一步去哪"的判断都写在**边**上（route_after_parse / route_after_validate），
-节点函数里不再藏 if。看一眼 draw_mermaid 的输出就知道所有可能的路径。
+所有"下一步去哪"的判断都写在**边**上（route_after_*），节点函数里不再藏 if。
+看一眼 draw_mermaid 的输出就知道所有可能的路径。
 
 节点们：
     parse_intent  真模型（I6）      generate_sql  真模型（I7）
     validate_sql  AST 校验器        execute_sql   只读执行器
-    ask_clarification  纯格式化
+    ask_clarification  纯格式化     analyze_error / revise_sql  错误分类与修复（I9）
 """
 
 from __future__ import annotations
@@ -24,9 +28,11 @@ import uuid
 
 from langgraph.graph import END, START, StateGraph
 
+from app.agent.nodes.analyze_error import MAX_RETRIES, analyze_error, is_retryable
 from app.agent.nodes.clarify import ask_clarification
 from app.agent.nodes.generate_sql import generate_sql
 from app.agent.nodes.parse_intent import parse_intent
+from app.agent.nodes.revise_sql import revise_sql
 from app.agent.state import CopilotState
 from app.sql.executor import execute as run_query
 from app.sql.validator import validate_sql as run_validator
@@ -70,7 +76,10 @@ def execute_sql(state: CopilotState) -> dict:
     validation = state["validation_result"]
     result = run_query(validation["sql"])
     # mode="json" 把 datetime/Decimal 转成字符串，state 才能进 JSON / Langfuse
-    return {"execution_result": result.model_dump(mode="json")}
+    update = {"execution_result": result.model_dump(mode="json")}
+    if result.success:
+        update["error"] = None  # 重试成功后，把上一次失败留下的错误描述清掉
+    return update
 
 
 # --------------------------------------------------------------------------
@@ -89,6 +98,25 @@ def route_after_validate(state: CopilotState) -> str:
     return "execute_sql" if validation.get("ok") else "end"
 
 
+def route_after_execute(state: CopilotState) -> str:
+    """执行成功就结束（I10 会改成去 analyze_result）；失败就去分类。"""
+    execution = state.get("execution_result") or {}
+    return "end" if execution.get("success") else "analyze_error"
+
+
+def route_after_error(state: CopilotState) -> str:
+    """这是环的"闸门"：错误可修、且还没到上限，才允许回头再试一次。
+
+    回边 revise_sql → validate_sql 本身会让图无限转下去，
+    真正终止循环的是这里对 retry_count 的检查（每次 revise_sql 都会 +1）。
+    """
+    execution = state.get("execution_result") or {}
+    retries = state.get("retry_count", 0)
+    if is_retryable(execution.get("error_code")) and retries < MAX_RETRIES:
+        return "revise_sql"
+    return "end"
+
+
 # --------------------------------------------------------------------------
 # 组图
 # --------------------------------------------------------------------------
@@ -101,6 +129,8 @@ def build_graph():
     builder.add_node("generate_sql", generate_sql)
     builder.add_node("validate_sql", validate_sql)
     builder.add_node("execute_sql", execute_sql)
+    builder.add_node("analyze_error", analyze_error)
+    builder.add_node("revise_sql", revise_sql)
 
     builder.add_edge(START, "parse_intent")
 
@@ -119,7 +149,18 @@ def build_graph():
         route_after_validate,
         {"execute_sql": "execute_sql", "end": END},
     )
-    builder.add_edge("execute_sql", END)
+    builder.add_conditional_edges(
+        "execute_sql",
+        route_after_execute,
+        {"end": END, "analyze_error": "analyze_error"},
+    )
+    builder.add_conditional_edges(
+        "analyze_error",
+        route_after_error,
+        {"revise_sql": "revise_sql", "end": END},
+    )
+    # 回边：改写完的 SQL 必须重新走完整校验，不能直接执行
+    builder.add_edge("revise_sql", "validate_sql")
 
     # name 会出现在 LangSmith/Langfuse 的轨迹里，起个稳定的名字，别以后改
     return builder.compile(name="db-copilot")
