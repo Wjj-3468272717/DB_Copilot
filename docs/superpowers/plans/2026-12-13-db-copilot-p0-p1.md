@@ -230,3 +230,13 @@ eeds_clarification=true 的空候选；I8 用条件边正式短路。
 - 空结果不调模型：直接输出"0 行，不能据此断定业务上不存在"。
 - 失败路径（校验拒绝 / 重试耗尽 / 不可重试）走确定性 【查询失败】 文案，不调模型。
 - graph 路由改为：validate 失败 / 执行成功 / error 终止 都汇入 ormat_answer → END；sk_clarification 保持自产 inal_answer → END。
+
+### I11 FastAPI 接入
+- 新增 pp/main.py、pp/api/routes.py、pp/api/schemas.py。
+- POST /query 请求 {question, thread_id?}，响应 {request_id, thread_id, status, final_answer, sql, columns, rows, row_count, error}。
+- status: nswered | 
+eeds_clarification | ailed；内部字段（schema_context / sql_candidate / validation_result / retry_count / 完整 state）不进响应。
+- endpoint 用同步 def，由 FastAPI 放进线程池；graph.invoke 异常统一捕获、logger.exception 记录、返回脱敏 internal_error，堆栈不外泄。
+- 实测：uv run uvicorn app.main:app --port 8000；本机 8010 端口被 Windows 保留（WinError 10013），换空闲端口 7841 成功。
+- PowerShell 5.1 的 Invoke-RestMethod 会把无 charset 的 JSON 按 Latin-1 显示乱码，实际响应是 UTF-8；用 Python httpx 读 esp.json() 正常。
+- 测试：TestClient + 假模型，覆盖 answered / needs_clarification / failed / 空问题 422，共 4 条。
